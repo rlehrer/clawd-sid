@@ -1,0 +1,640 @@
+#include "splash.h"
+#include "splash_animations.h"
+#include "splash_geometry.h"
+#include "charge_anim.h"
+#include "ui.h"
+#include "theme.h"
+#include "usage_rate.h"
+#include "hal/board_caps.h"
+#include "hal/display_hal.h"
+#include <Arduino.h>
+#include <string.h>
+#include <esp_heap_caps.h>
+
+// 20×20 grid. CELL sized so the canvas fits the smaller display dimension —
+// the canvas is square and centered, so on portrait or letterboxed panels
+// it leaves vertical margin rather than cropping. On PSRAM-less boards the
+// buffer is rendered tiny (cell == 1) and LVGL scales it up to fill the panel;
+// the geometry decision lives in splash_compute_geometry() (splash_geometry.h).
+#define GRID         SPLASH_GRID
+static int  cell      = 24;        // recomputed in splash_init()
+static int  canvas_w  = GRID * 24;
+static int  canvas_h  = GRID * 24;
+
+// Background fallback when palette is missing
+#define COL_EMPTY    0x0000  // true black (matches THEME_BG)
+
+LV_FONT_DECLARE(font_styrene_28);
+
+static lv_obj_t *splash_container = NULL;
+static lv_obj_t *canvas = NULL;
+static lv_obj_t *label_status = NULL;     // shown only when no animations loaded
+static uint16_t *canvas_buf = NULL;        // 480x480 RGB565 (PSRAM)
+
+static uint16_t cur_anim = 0;
+static uint16_t cur_frame = 0;
+static uint32_t frame_started_ms = 0;
+static uint32_t last_pick_ms = 0;
+static bool active = false;
+
+// While splash is showing, auto-cycle to the next animation in the current
+// rate-driven group every this many ms.
+#define SPLASH_ROTATE_INTERVAL_MS 20000
+
+// Usage-rate animation groups: 4 groups × up to 4 animations each.
+// Filled at init by matching literal names from splash_anims[].
+#define GROUP_COUNT 4
+#define GROUP_MAX   5
+static int8_t  group_lists[GROUP_COUNT][GROUP_MAX];
+static uint8_t group_size[GROUP_COUNT] = {0};
+static uint8_t group_rotation[GROUP_COUNT] = {0};
+
+static const char* GROUP_NAMES[GROUP_COUNT][GROUP_MAX] = {
+    // Every animation in splash_anims[] should appear in exactly one group,
+    // otherwise it is only ever reachable by pressing PWR. The five Session
+    // Browser ones are sorted by mood, not by their buddy meaning — "limit"
+    // lands in heavy because that is when it reads as true here.
+    //
+    // Group 0 — idle / sleepy
+    { "expression sleep", "idle breathe", "idle blink", "expression wink", "done" },
+    // Group 1 — normal pace
+    { "idle look around", "work think", "work coding", "think", "allow" },
+    // Group 2 — active
+    { "dance sway", "expression surprise", "dance bounce", "write", NULL },
+    // Group 3 — heavy
+    { "dance bounce dj", "dance sway dj", "dance djmix", "limit", NULL },
+};
+
+// Host-driven animation (see splash_set_anim). -1 = no override, the usage-rate
+// groups decide. `forced_req` remembers what the host last asked for so a poll
+// repeating the same name is a no-op rather than a re-render.
+static int  forced_idx = -1;
+static char forced_req[24] = "";
+
+static void resolve_group_lists(void) {
+    for (int g = 0; g < GROUP_COUNT; g++) {
+        group_size[g] = 0;
+        for (int s = 0; s < GROUP_MAX; s++) {
+            group_lists[g][s] = -1;
+            const char* want = GROUP_NAMES[g][s];
+            if (!want) continue;
+            for (int i = 0; i < SPLASH_ANIM_COUNT; i++) {
+                if (strcmp(splash_anims[i].name, want) == 0) {
+                    group_lists[g][group_size[g]++] = (int8_t)i;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static uint16_t *row_buf = NULL;   // scratch row, sized to canvas_w (PSRAM path)
+
+// ─── Two render paths ────────────────────────────────────────────────────────
+// PSRAM boards (S3) draw the pixel art into an LVGL canvas at native size and
+// let LVGL flush it — they have the RAM and cores to spare, no transform needed.
+//
+// PSRAM-less boards (C6) can't hold a 480×480 canvas. The prior approach (tiny
+// 20×20 canvas + LVGL image-scale) made LVGL software-transform the whole
+// upscaled frame on every redraw — measured ~0.76 µs/output-px, i.e. 100–220 ms
+// per frame on the single-core C6, and partial invalidation of a transformed
+// image both fails to clip the transform and smears. Instead we upscale the
+// 20×20 cells ourselves with trivial nearest-neighbour replication and push only
+// the *changed* cells straight to the panel via the display HAL, bypassing LVGL.
+// That removes the transform cost (leaving just the QSPI flush) and the
+// dirty-rect is exact, so no smearing.
+#ifndef BOARD_HAS_PSRAM
+#  define SPLASH_DIRECT_DRAW 1
+#else
+#  define SPLASH_DIRECT_DRAW 0
+#endif
+
+#if SPLASH_DIRECT_DRAW
+static uint16_t*       strip_buf = NULL;   // one grid-row band: (GRID*scr_cell)×scr_cell
+static int             scr_cell  = 24;     // on-screen px per grid cell
+static int             scr_offx  = 0;      // centering offsets (square art on panel)
+static int             scr_offy  = 0;
+static uint8_t         prev_cells[GRID * GRID];
+static const uint16_t* prev_palette = NULL;
+static bool            prev_valid   = false;
+static bool            force_full   = false;  // repaint everything on the next render
+// Counts finished LVGL refreshes (incremented from the flush callback).
+// splash_show remembers the count and waits for it to change before it
+// draws straight to the panel again.
+static volatile uint32_t refresh_seq = 0;
+static uint32_t          wait_seq      = 0;
+static uint32_t          wait_until_ms = 0;
+
+void splash_note_refresh_done(void) { refresh_seq++; }
+
+// Upscale grid cells [gx0..gx1]×[gy0..gy1] and push them to the panel, one
+// grid-row band at a time so the scratch buffer stays (GRID*scr_cell × scr_cell).
+static size_t          strip_bytes = 0;
+
+// Rows per panel write. Every pixel row inside one grid-cell band is the same,
+// so the band can go out as several identical shorter writes. Trip Buddy
+// builds cap the strip at 8 rows (480×8×2 = 7.5 KB instead of 23 KB) to leave
+// internal RAM for Wi-Fi + TLS; everyone else keeps one write per band.
+#ifdef TRIP_BUDDY
+#  if TRIP_BUDDY
+#    define STRIP_MAX_ROWS 8
+#  endif
+#endif
+#ifndef STRIP_MAX_ROWS
+#  define STRIP_MAX_ROWS 1024
+#endif
+
+static void blit_cells_at(const uint8_t* cells, const uint16_t* palette,
+                          int gx0, int gy0, int gx1, int gy1,
+                          int offx, int offy, int spc) {
+    if (!strip_buf) return;
+    const int bw  = (gx1 - gx0 + 1) * spc;          // band width, px
+    int rows = (int)(strip_bytes / ((size_t)bw * 2)); // identical rows per write
+    if (rows > spc) rows = spc;
+    if (rows < spc) rows &= ~1;                      // even slices (CO5300)
+    if (rows < 1) return;                            // never overrun the buffer
+    const int px  = offx + gx0 * spc;
+    for (int gy = gy0; gy <= gy1; gy++) {
+        for (int gx = gx0; gx <= gx1; gx++) {       // expand one source row across
+            uint8_t code = cells[gy * GRID + gx];
+            uint16_t color = (palette && code < SPLASH_PALETTE_SIZE) ? palette[code] : COL_EMPTY;
+            uint16_t* p = &strip_buf[(gx - gx0) * spc];
+            for (int i = 0; i < spc; i++) p[i] = color;
+        }
+        for (int dy = 1; dy < rows; dy++)            // replicate that row down
+            memcpy(&strip_buf[dy * bw], strip_buf, bw * 2);
+        for (int y0 = 0; y0 < spc; y0 += rows)
+            display_hal_draw_bitmap(px, offy + gy * spc + y0, bw,
+                                    spc - y0 < rows ? spc - y0 : rows, strip_buf);
+    }
+}
+
+static void blit_cells(const uint8_t* cells, const uint16_t* palette,
+                       int gx0, int gy0, int gx1, int gy1) {
+    blit_cells_at(cells, palette, gx0, gy0, gx1, gy1, scr_offx, scr_offy, scr_cell);
+}
+
+static void render_frame(const uint8_t *cells, const uint16_t *palette) {
+    if (!strip_buf) return;
+    if (!active) return;          // never draw to the panel while not shown
+    bool full = force_full || !prev_valid || palette != prev_palette;
+    force_full = false;
+
+    int gx0 = 0, gy0 = 0, gx1 = GRID - 1, gy1 = GRID - 1;
+    if (!full) {                                     // bounding box of changed cells
+        gx0 = GRID; gy0 = GRID; gx1 = -1; gy1 = -1;
+        for (int gy = 0; gy < GRID; gy++)
+            for (int gx = 0; gx < GRID; gx++)
+                if (cells[gy * GRID + gx] != prev_cells[gy * GRID + gx]) {
+                    if (gx < gx0) gx0 = gx;
+                    if (gx > gx1) gx1 = gx;
+                    if (gy < gy0) gy0 = gy;
+                    if (gy > gy1) gy1 = gy;
+                }
+        if (gx1 < 0) return;                         // identical frame, nothing to do
+    }
+
+    blit_cells(cells, palette, gx0, gy0, gx1, gy1);
+
+    memcpy(prev_cells, cells, GRID * GRID);
+    prev_palette = palette;
+    prev_valid   = true;
+}
+
+#else  // ── PSRAM: LVGL canvas render (unchanged) ──
+
+// LVGL draws the canvas itself here, so there is no direct paint to hold back.
+// main.cpp calls this on every board, so it still has to exist.
+void splash_note_refresh_done(void) {}
+
+static void render_frame(const uint8_t *cells, const uint16_t *palette) {
+    if (!row_buf || !canvas_buf) return;
+    for (int gy = 0; gy < GRID; gy++) {
+        for (int gx = 0; gx < GRID; gx++) {
+            uint8_t code = cells[gy * GRID + gx];
+            uint16_t color = (palette && code < SPLASH_PALETTE_SIZE) ? palette[code] : COL_EMPTY;
+            uint16_t *p = &row_buf[gx * cell];
+            for (int i = 0; i < cell; i++) p[i] = color;
+        }
+        for (int dy = 0; dy < cell; dy++) {
+            memcpy(&canvas_buf[(gy * cell + dy) * canvas_w], row_buf, canvas_w * 2);
+        }
+    }
+    if (canvas) lv_obj_invalidate(canvas);
+}
+#endif
+
+// ---- Mini creature: a small animated creature for embedding in other screens
+//      (e.g. the idle "sleeping" indicator). Self-contained — its own canvas and
+//      buffer, independent of the full-screen splash above. ----
+static lv_obj_t  *mini_canvas = NULL;
+static uint16_t  *mini_buf = NULL;
+static int        mini_cell = 0;
+static int        mini_w = 0;
+static const splash_anim_def_t *mini_anim = NULL;
+static uint16_t   mini_frame = 0;
+static uint32_t   mini_started = 0;
+
+static void mini_render(void) {
+    if (!mini_buf || !mini_anim) return;
+    const uint8_t *cells = mini_anim->frames[mini_frame];
+    const uint16_t *pal = mini_anim->palette;
+    for (int gy = 0; gy < GRID; gy++) {
+        for (int gx = 0; gx < GRID; gx++) {
+            uint8_t code = cells[gy * GRID + gx];
+            uint16_t color = (pal && code < SPLASH_PALETTE_SIZE) ? pal[code] : COL_EMPTY;
+            for (int dy = 0; dy < mini_cell; dy++) {
+                uint16_t *dst = &mini_buf[(gy * mini_cell + dy) * mini_w + gx * mini_cell];
+                for (int dx = 0; dx < mini_cell; dx++) dst[dx] = color;
+            }
+        }
+    }
+    if (mini_canvas) lv_obj_invalidate(mini_canvas);
+}
+
+lv_obj_t* splash_mini_create(lv_obj_t *parent, const char *anim_name, int px) {
+    mini_anim = NULL;
+    for (int i = 0; i < SPLASH_ANIM_COUNT; i++) {
+        if (strcmp(splash_anims[i].name, anim_name) == 0) { mini_anim = &splash_anims[i]; break; }
+    }
+    if (!mini_anim) return NULL;
+    mini_cell = px / GRID;
+    if (mini_cell < 1) mini_cell = 1;
+    mini_w = GRID * mini_cell;
+#ifdef BOARD_HAS_PSRAM
+    const uint32_t caps = MALLOC_CAP_SPIRAM;
+#else
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#endif
+    mini_buf = (uint16_t*)heap_caps_malloc(mini_w * mini_w * 2, caps);
+    if (!mini_buf) return NULL;
+    mini_canvas = lv_canvas_create(parent);
+    lv_canvas_set_buffer(mini_canvas, mini_buf, mini_w, mini_w, LV_COLOR_FORMAT_RGB565);
+    mini_frame = 0;
+    mini_started = millis();
+    mini_render();
+    return mini_canvas;
+}
+
+void splash_mini_tick(void) {
+    if (!mini_buf || !mini_anim || mini_anim->frame_count == 0) return;
+    if (millis() - mini_started < mini_anim->holds[mini_frame]) return;
+    mini_started = millis();
+    mini_frame = (mini_frame + 1) % mini_anim->frame_count;
+    mini_render();
+}
+
+static void show_placeholder() {
+    // Solid dark background + centered status label. On the direct-draw path
+    // there's no canvas; the black container is the background and the LVGL
+    // label shows over it.
+#if !SPLASH_DIRECT_DRAW
+    if (canvas_buf) {
+        for (int i = 0; i < canvas_w * canvas_h; i++) canvas_buf[i] = COL_EMPTY;
+    }
+    if (canvas) lv_obj_invalidate(canvas);
+#endif
+    if (label_status) lv_obj_clear_flag(label_status, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Panel extent the creature is sized to. On a round panel the full square
+// crowds the rim and its corners fall outside the visible circle, so the art
+// gets 5/6 of it instead (360 -> 300 px on the Knob-1.8), centred as usual.
+static int splash_art_dim(int dim) {
+    return board_caps().is_round ? dim * 5 / 6 : dim;
+}
+
+void splash_init(lv_obj_t *parent) {
+    const BoardCaps& c = board_caps();
+
+    // Shared full-screen black container — the splash background.
+    splash_container = lv_obj_create(parent);
+    lv_obj_set_size(splash_container, c.width, c.height);
+    lv_obj_set_pos(splash_container, 0, 0);
+    lv_obj_set_style_bg_color(splash_container, THEME_BG, 0);
+    lv_obj_set_style_bg_opa(splash_container, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(splash_container, 0, 0);
+    lv_obj_set_style_pad_all(splash_container, 0, 0);
+    lv_obj_clear_flag(splash_container, LV_OBJ_FLAG_SCROLLABLE);
+
+#if SPLASH_DIRECT_DRAW
+    // Direct-to-panel path (no PSRAM): no LVGL canvas. Compute on-screen cell
+    // size + centering, and a scratch band buffer sized for one grid-row strip
+    // across the square art (GRID*scr_cell × scr_cell). On the C6 that's
+    // 480×24×2 ≈ 23 KB of internal SRAM.
+    int mind = splash_art_dim((c.width < c.height) ? c.width : c.height);
+    scr_cell = mind / GRID;
+    int side = GRID * scr_cell;
+    scr_offx = (c.width  - side) / 2;
+    scr_offy = (c.height - side) / 2;
+    strip_bytes = (size_t)side * (scr_cell < STRIP_MAX_ROWS ? scr_cell : STRIP_MAX_ROWS) * 2;
+    strip_buf = (uint16_t*)heap_caps_malloc(strip_bytes,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!strip_buf) {
+        Serial.println("splash: strip buffer alloc failed");
+        return;
+    }
+#else
+    // PSRAM path: render into an LVGL canvas at native size (no transform).
+    SplashGeometry geo = splash_compute_geometry(splash_art_dim(c.width),
+                                                 splash_art_dim(c.height), true);
+    cell                = geo.cell;
+    canvas_w            = geo.canvas_dim;
+    canvas_h            = geo.canvas_dim;
+    const int img_scale = geo.scale;
+
+    canvas_buf = (uint16_t*)heap_caps_malloc(canvas_w * canvas_h * 2, MALLOC_CAP_SPIRAM);
+    row_buf    = (uint16_t*)heap_caps_malloc(canvas_w * 2,            MALLOC_CAP_SPIRAM);
+    if (!canvas_buf || !row_buf) {
+        Serial.println("splash: failed to alloc canvas buffer");
+        return;
+    }
+
+    canvas = lv_canvas_create(splash_container);
+    lv_canvas_set_buffer(canvas, canvas_buf, canvas_w, canvas_h, LV_COLOR_FORMAT_RGB565);
+    if (img_scale != SPLASH_SCALE_UNITY) {
+        lv_image_set_antialias(canvas, false);
+        lv_image_set_pivot(canvas, canvas_w / 2, canvas_h / 2);
+        lv_image_set_scale(canvas, img_scale);
+    }
+    lv_obj_center(canvas);
+#endif
+
+    // Placeholder label (visible only when no animations are loaded)
+    label_status = lv_label_create(splash_container);
+    lv_label_set_text(label_status,
+        "no animations loaded\n\n"
+        "run tools/scrape_claudepix.js\n"
+        "then tools/convert_to_c.js");
+    lv_obj_set_style_text_font(label_status, &font_styrene_28, 0);
+    lv_obj_set_style_text_color(label_status, lv_color_hex(0xb0aea5), 0);
+    lv_obj_set_style_text_align(label_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(label_status);
+
+    resolve_group_lists();
+
+    if (SPLASH_ANIM_COUNT == 0) {
+        show_placeholder();
+    } else {
+        lv_obj_add_flag(label_status, LV_OBJ_FLAG_HIDDEN);
+#if !SPLASH_DIRECT_DRAW
+        // PSRAM path pre-renders frame 0 into the canvas buffer. The direct
+        // path draws nothing here — render_frame() bails while inactive, so the
+        // splash never paints to the panel before it's actually shown.
+        const splash_anim_def_t *a = &splash_anims[0];
+        render_frame(a->frames[0], a->palette);
+#endif
+        frame_started_ms = millis();
+    }
+
+    lv_obj_add_flag(splash_container, LV_OBJ_FLAG_HIDDEN);
+}
+
+void splash_tick(void) {
+    if (!active || SPLASH_ANIM_COUNT == 0) return;
+
+    // The charge overlay is an ordinary LVGL widget, but on the direct-draw
+    // boards this module paints straight onto the panel and would scribble
+    // over it. Standing still for the two seconds it runs is enough.
+    if (charge_anim_is_active()) return;
+
+    // Same deal for the hold-to-pair overlay — it sits on screen only while a
+    // finger is on the button, so freezing the creature that long is fine.
+    if (ui_pair_overlay_active()) return;
+
+#if SPLASH_DIRECT_DRAW
+    // Full redraw after showing again - only once LVGL has finished a
+    // complete refresh, otherwise the remaining black strips paint over
+    // half the buddy.
+    //
+    // The emergency brake is needed because without a change there is no
+    // refresh either: if LVGL had nothing to redraw, refresh_seq would never
+    // go up and the splash would stay empty for good.
+    if (force_full && (refresh_seq != wait_seq
+                       || (int32_t)(millis() - wait_until_ms) >= 0)) {
+        const splash_anim_def_t *fa = &splash_anims[cur_anim];
+        if (fa->frame_count) render_frame(fa->frames[cur_frame], fa->palette);
+    }
+#endif
+
+    // Auto-rotate to the next animation in the current group. Suspended while
+    // the host drives the animation — otherwise its choice would be dropped
+    // after SPLASH_ROTATE_INTERVAL_MS.
+    if (forced_idx < 0 && millis() - last_pick_ms >= SPLASH_ROTATE_INTERVAL_MS) {
+        splash_pick_for_current_rate();
+    }
+
+    const splash_anim_def_t *a = &splash_anims[cur_anim];
+    if (a->frame_count == 0) return;
+
+    uint16_t hold = a->holds[cur_frame];
+    if (millis() - frame_started_ms >= hold) {
+        cur_frame = (cur_frame + 1) % a->frame_count;
+        frame_started_ms = millis();
+        render_frame(a->frames[cur_frame], a->palette);
+    }
+}
+
+void splash_next(void) {
+    if (SPLASH_ANIM_COUNT == 0) return;
+    cur_anim = (cur_anim + 1) % SPLASH_ANIM_COUNT;
+    cur_frame = 0;
+    frame_started_ms = millis();
+    last_pick_ms = frame_started_ms;
+    const splash_anim_def_t *a = &splash_anims[cur_anim];
+    render_frame(a->frames[0], a->palette);
+    Serial.printf("splash: -> %s\n", a->name);
+}
+
+// Switch to splash_anims[idx] and draw its first frame.
+static void show_anim(int idx) {
+    cur_anim = (uint16_t)idx;
+    cur_frame = 0;
+    frame_started_ms = millis();
+    last_pick_ms = frame_started_ms;
+    const splash_anim_def_t *a = &splash_anims[cur_anim];
+    render_frame(a->frames[0], a->palette);
+}
+
+void splash_prev(void) {
+    if (SPLASH_ANIM_COUNT == 0) return;
+    show_anim((cur_anim + SPLASH_ANIM_COUNT - 1) % SPLASH_ANIM_COUNT);
+    Serial.printf("splash: <- %s\n", splash_anims[cur_anim].name);
+}
+
+void splash_set_anim(const char *name) {
+    if (SPLASH_ANIM_COUNT == 0) return;
+    if (!name) name = "";
+    if (strncmp(name, forced_req, sizeof(forced_req)) == 0) return;  // unchanged
+    strlcpy(forced_req, name, sizeof(forced_req));
+
+    if (name[0] == '\0') {                 // host released control
+        forced_idx = -1;
+        Serial.println("splash: host released, back to usage-rate groups");
+        if (active) splash_pick_for_current_rate();
+        return;
+    }
+    for (int i = 0; i < SPLASH_ANIM_COUNT; i++) {
+        if (strcmp(splash_anims[i].name, name) == 0) {
+            forced_idx = i;
+            Serial.printf("splash: host -> %s\n", name);
+            if (active) show_anim(i);
+            return;
+        }
+    }
+    // Unknown name (host newer than firmware): keep whatever is running rather
+    // than blanking the screen, but drop back to the device's own choice.
+    forced_idx = -1;
+    Serial.printf("splash: host asked for unknown anim '%s', ignoring\n", name);
+}
+
+void splash_pick_for_current_rate(void) {
+    if (SPLASH_ANIM_COUNT == 0) return;
+    if (forced_idx >= 0) { show_anim(forced_idx); return; }
+    int g = usage_rate_group();
+    if (g < 0 || g >= GROUP_COUNT) g = 0;
+    if (group_size[g] == 0) return;
+
+    uint8_t slot = group_rotation[g] % group_size[g];
+    group_rotation[g]++;
+    int8_t idx = group_lists[g][slot];
+    if (idx < 0) return;
+
+    cur_anim = (uint16_t)idx;
+    cur_frame = 0;
+    frame_started_ms = millis();
+    last_pick_ms = frame_started_ms;
+    const splash_anim_def_t *a = &splash_anims[cur_anim];
+    render_frame(a->frames[0], a->palette);
+}
+
+bool splash_is_active(void) { return active; }
+
+void splash_request_full_redraw(void) {
+#if SPLASH_DIRECT_DRAW
+    // LVGL fills the container black on unhide, and that black would erase a
+    // creature drawn now. Deferring to the next splash_tick() was not enough:
+    // this panel renders partially (BUF_LINES 20 of 480), so one
+    // lv_timer_handler() pass flushes only a few strips. The creature got
+    // painted between two of them, and the remaining black strips wiped part
+    // of it — from then on only changed cells are redrawn, so the damage
+    // stayed. Half a creature, or just the pixels that move.
+    //
+    // So wait for LVGL to report a finished pass (splash_note_refresh_done,
+    // called from the flush callback on the last strip). lv_refr_now() would
+    // be the obvious tool but the callers run from LVGL event handlers and
+    // animation callbacks — starting a refresh from inside one is asking for
+    // trouble.
+    force_full    = true;
+    wait_seq      = refresh_seq;
+    wait_until_ms = millis() + 250;   // emergency brake, see splash_tick
+#endif
+}
+
+void splash_show(void) {
+    splash_pick_for_current_rate();   // select animation; direct path defers the draw
+    if (splash_container) lv_obj_clear_flag(splash_container, LV_OBJ_FLAG_HIDDEN);
+    active = true;
+    splash_request_full_redraw();
+}
+
+void splash_hide(void) {
+    if (splash_container) lv_obj_add_flag(splash_container, LV_OBJ_FLAG_HIDDEN);
+    active = false;
+}
+
+lv_obj_t* splash_get_root(void) {
+    return splash_container;
+}
+
+// ---- Attention creature (see splash.h) ----
+// The direct-draw splash, re-aimed at an arbitrary square: same cell upscaler,
+// same strip buffer (free while the splash itself is hidden), same "repaint
+// once LVGL has finished a pass" rule. No canvas, so no extra RAM — on the
+// 480×480 C6 a 240 px creature at 12 px/cell needs one 240×12 band (5.6 KB)
+// of the existing strip buffer.
+#if SPLASH_DIRECT_DRAW
+static const splash_anim_def_t* attn_anim = NULL;
+static int      attn_x = 0, attn_y = 0, attn_cell = 0;
+static uint16_t attn_frame = 0;
+static uint32_t attn_frame_ms = 0;
+static uint32_t attn_seen_seq = 0;
+static bool     attn_full = true;
+static uint8_t  attn_prev[GRID * GRID];
+
+bool splash_attn_start(const char *anim_name, int x, int y, int px) {
+    attn_anim = NULL;
+    if (!strip_buf || active) return false;
+    for (int i = 0; i < SPLASH_ANIM_COUNT; i++) {
+        if (strcmp(splash_anims[i].name, anim_name) == 0) { attn_anim = &splash_anims[i]; break; }
+    }
+    if (!attn_anim || attn_anim->frame_count == 0) { attn_anim = NULL; return false; }
+    attn_cell = (px / GRID) & ~1;                 // even cell → even band edges
+    if (attn_cell < 2) attn_cell = 2;
+    while (attn_cell > 2 && (size_t)GRID * attn_cell * 2 * 2 > strip_bytes) attn_cell -= 2;
+    attn_x = x & ~1;
+    attn_y = y & ~1;
+    attn_frame = 0;
+    attn_frame_ms = millis();
+    attn_full = true;
+    attn_seen_seq = refresh_seq - 1;              // wait for LVGL's pass of the new screen
+    return true;
+}
+
+void splash_attn_stop(void) { attn_anim = NULL; }
+bool splash_attn_active(void) { return attn_anim != NULL; }
+
+void splash_attn_tick(void) {
+    if (!attn_anim || !strip_buf) return;
+    // Overlays are LVGL widgets drawn over us: stand still while they show,
+    // and repaint everything once they're gone.
+    if (charge_anim_is_active() || ui_pair_overlay_active()) { attn_full = true; return; }
+    if (refresh_seq != attn_seen_seq) {           // LVGL may have painted over the square
+        attn_seen_seq = refresh_seq;
+        attn_full = true;
+    }
+    bool advance = false;
+    if (millis() - attn_frame_ms >= attn_anim->holds[attn_frame]) {
+        attn_frame = (attn_frame + 1) % attn_anim->frame_count;
+        attn_frame_ms = millis();
+        advance = true;
+    }
+    if (!advance && !attn_full) return;
+
+    const uint8_t* cells = attn_anim->frames[attn_frame];
+    int gx0 = 0, gy0 = 0, gx1 = GRID - 1, gy1 = GRID - 1;
+    if (!attn_full) {
+        gx0 = GRID; gy0 = GRID; gx1 = -1; gy1 = -1;
+        for (int gy = 0; gy < GRID; gy++)
+            for (int gx = 0; gx < GRID; gx++)
+                if (cells[gy * GRID + gx] != attn_prev[gy * GRID + gx]) {
+                    if (gx < gx0) gx0 = gx;
+                    if (gx > gx1) gx1 = gx;
+                    if (gy < gy0) gy0 = gy;
+                    if (gy > gy1) gy1 = gy;
+                }
+        if (gx1 < 0) return;
+    }
+    attn_full = false;
+    blit_cells_at(cells, attn_anim->palette, gx0, gy0, gx1, gy1, attn_x, attn_y, attn_cell);
+    memcpy(attn_prev, cells, GRID * GRID);
+}
+
+uint32_t splash_refresh_count(void) { return refresh_seq; }
+
+uint16_t* splash_scratch(size_t *bytes) {
+    if (!strip_buf || active || attn_anim) { if (bytes) *bytes = 0; return NULL; }
+    if (bytes) *bytes = strip_bytes;
+    return strip_buf;
+}
+#else
+bool splash_attn_start(const char *anim_name, int x, int y, int px) {
+    (void)anim_name; (void)x; (void)y; (void)px;
+    return false;
+}
+void splash_attn_stop(void) {}
+void splash_attn_tick(void) {}
+bool splash_attn_active(void) { return false; }
+uint32_t splash_refresh_count(void) { return 0; }
+uint16_t* splash_scratch(size_t *bytes) { if (bytes) *bytes = 0; return NULL; }
+#endif
